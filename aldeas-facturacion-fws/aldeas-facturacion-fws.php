@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Aldeas Facturacion FWS
  * Description:  Integración automática con la API FWS (Softarch) para facturación electrónica desde WooCommerce.
- * Version:      2.2.0
+ * Version:      2.3.0
  * Author:       Desarrollo Interno
  * Text Domain:  aldeas-fws
  */
@@ -129,6 +129,27 @@ function afws_set_secuencia_serie( $serie, $nueva ) {
     update_option( 'afws_categorias', $cats );
 }
 
+/** Extrae la secuencia de un número de factura "XXX-XXX-000000055" → 55 (0 si no se puede). */
+function afws_secuencia_de_numero( $numero ) {
+    return preg_match( '/(\d+)\s*$/', (string) $numero, $m ) ? (int) $m[1] : 0;
+}
+
+/**
+ * Secuencias indicadas manualmente por el administrador en el panel del pedido
+ * ("Secuencia a usar", opcional). Devuelve [ cat_id => secuencia ] solo con valores > 0.
+ */
+function afws_overrides_desde_post( $order_id ) {
+    if ( empty( $_POST['afws_secuencia_forzada'] ) || ! is_array( $_POST['afws_secuencia_forzada'] ) ) return [];
+    if ( ! current_user_can( 'manage_woocommerce' ) ) return [];
+    if ( ! wp_verify_nonce( $_POST['afws_sec_nonce'] ?? '', 'afws_sec_forzada_' . (int) $order_id ) ) return [];
+    $out = [];
+    foreach ( $_POST['afws_secuencia_forzada'] as $cat_id => $sec ) {
+        $sec = (int) $sec;
+        if ( $sec > 0 ) $out[ (int) $cat_id ] = $sec;
+    }
+    return $out;
+}
+
 // ── Categoría configurada de un ítem (usa el producto padre en variaciones) ──
 
 function afws_cat_de_item( $item, $cfg_cats ) {
@@ -250,6 +271,16 @@ function afws_settings_page() {
         echo '<div class="notice notice-success"><p>Categoría eliminada.</p></div>';
     }
 
+    // Actualizar secuencias por serie (antes de leer los valores que se muestran)
+    if ( isset( $_POST['afws_sec_serie_save'] ) ) {
+        check_admin_referer( 'afws_sec_serie' );
+        foreach ( (array) ( $_POST['afws_sec_serie_val'] ?? [] ) as $serie => $val ) {
+            $serie = sanitize_text_field( wp_unslash( $serie ) );
+            if ( (int) $val > 0 ) afws_set_secuencia_serie( $serie, (int) $val );
+        }
+        echo '<div class="notice notice-success"><p><strong>Secuencias actualizadas.</strong></p></div>';
+    }
+
     // Marcar pedidos antiguos como facturados
     if ( isset( $_POST['afws_limpiar'] ) ) {
         check_admin_referer( 'afws_limpiar' );
@@ -351,7 +382,7 @@ function afws_settings_page() {
                     <td><?= esc_html( $cfg['tipo_cliente'] ) ?></td>
                     <td><?= esc_html( $cfg['almacen'] ) ?></td>
                     <td><?= esc_html( $cfg['serie'] ) ?></td>
-                    <td><?= esc_html( $cfg['secuencia'] ) ?></td>
+                    <td><?= (int) afws_leer_secuencia_serie( $cfg['serie'], $cfg['secuencia'] ?? 1 ) ?></td>
                     <td><small><?= esc_html( substr( $obs, 0, 40 ) ) ?><?= strlen( $obs ) > 40 ? '...' : '' ?></small></td>
                     <td><a href="<?= esc_url( $del_url ) ?>" onclick="return confirm('¿Eliminar esta categoría?')" class="button button-small">Eliminar</a></td>
                 </tr>
@@ -414,30 +445,13 @@ function afws_settings_page() {
         foreach ( $cats as $cat_id => $cfg ) {
             $serie = $cfg['serie'];
             if ( ! isset( $series_unicas[ $serie ] ) ) {
-                $serie_key  = 'afws_secuencia_serie_' . sanitize_key( $serie );
-                $sec_actual = (int) get_option( $serie_key, 0 );
-                if ( $sec_actual === 0 ) $sec_actual = (int) $cfg['secuencia'];
-                $series_unicas[ $serie ] = $sec_actual;
+                $series_unicas[ $serie ] = afws_leer_secuencia_serie( $serie, $cfg['secuencia'] ?? 1 );
             }
         }
         if ( ! empty( $series_unicas ) ) :
         ?>
         <form method="post">
             <?php wp_nonce_field( 'afws_sec_serie' ); ?>
-            <?php if ( isset( $_POST['afws_sec_serie_save'] ) ) {
-                check_admin_referer( 'afws_sec_serie' );
-                foreach ( $_POST['afws_sec_serie_val'] ?? [] as $serie => $val ) {
-                    $serie_key = 'afws_secuencia_serie_' . sanitize_key( sanitize_text_field( $serie ) );
-                    update_option( $serie_key, (int) $val );
-                    foreach ( $cats as $cat_id => $cfg ) {
-                        if ( $cfg['serie'] === $serie ) {
-                            $cats[ $cat_id ]['secuencia'] = (int) $val;
-                        }
-                    }
-                }
-                update_option( 'afws_categorias', $cats );
-                echo '<div class="notice notice-success inline"><p>Secuencias actualizadas.</p></div>';
-            } ?>
             <table class="widefat" style="max-width:500px;margin-bottom:10px;">
                 <thead><tr><th>Serie</th><th>Próxima secuencia</th><th>Categorías que la usan</th></tr></thead>
                 <tbody>
@@ -555,6 +569,7 @@ function afws_display_fields_in_admin( $order ) {
         echo '<em style="font-size:11px;color:#856404;">Use "Emitir / Reintentar Factura FWS" en Acciones del pedido: solo se reenviarán las categorías que faltan.</em>';
         echo '</div>';
         $caja_error();
+        afws_render_secuencia_forzada( $oid, $order, $cats_config, $facturas_parc );
         afws_render_marcar_erp( $oid, $order, $cats_config, $facturas_parc );
 
     // D: legado
@@ -576,8 +591,36 @@ function afws_display_fields_in_admin( $order ) {
         echo '<span style="font-size:12px;color:#721c24;">Use "Emitir / Reintentar Factura FWS" en Acciones del pedido (el pedido debe estar En proceso o Completado).</span>';
         echo '</div>';
         $caja_error();
+        afws_render_secuencia_forzada( $oid, $order, $cats_config );
         afws_render_marcar_erp( $oid, $order, $cats_config );
     }
+}
+
+/**
+ * Campo opcional "Secuencia a usar" por categoría pendiente.
+ * Se aplica al elegir "Emitir / Reintentar Factura FWS" (o al pasar el pedido a En proceso/Completado)
+ * y pulsar Actualizar. Vacío = se usa la próxima secuencia de la configuración.
+ */
+function afws_render_secuencia_forzada( $oid, $order, $cats_config, $ya_facturadas = [] ) {
+    $ok_ids = array_map( 'intval', array_column( $ya_facturadas, 'cat_id' ) );
+    $faltan = array_values( array_diff( afws_categorias_del_pedido( $order ), $ok_ids ) );
+    if ( empty( $faltan ) ) return;
+
+    echo '<div style="margin-top:8px;padding:10px;border:1px solid #2271b1;background:#f0f6fc;">';
+    echo '<p style="margin:0 0 8px;font-size:12px;"><strong>Secuencia a usar (opcional)</strong><br>Déjelo vacío para usar la próxima secuencia de la configuración. Si escribe un número, se enviará con esa secuencia y la configuración pasará a la siguiente (número + 1). Luego elija <em>"Emitir / Reintentar Factura FWS"</em> en Acciones del pedido y pulse Actualizar.</p>';
+    wp_nonce_field( 'afws_sec_forzada_' . $oid, 'afws_sec_nonce' );
+    foreach ( $faltan as $cat_id ) {
+        $cfg = $cats_config[ $cat_id ] ?? null;
+        if ( ! $cfg ) continue;
+        $term     = get_term( $cat_id, 'product_cat' );
+        $cat_name = $term && ! is_wp_error( $term ) ? $term->name : 'Cat #' . $cat_id;
+        $prox     = afws_leer_secuencia_serie( $cfg['serie'], $cfg['secuencia'] ?? 1 );
+        echo '<div style="margin-bottom:6px;">';
+        echo '<label style="font-size:12px;display:block;margin-bottom:3px;"><strong>' . esc_html( $cat_name ) . '</strong> – Serie ' . esc_html( $cfg['serie'] ) . ' – próxima en configuración: <strong>' . (int) $prox . '</strong></label>';
+        echo '<input type="number" min="1" name="afws_secuencia_forzada[' . esc_attr( $cat_id ) . ']" placeholder="' . esc_attr( $prox ) . '" style="width:100%;">';
+        echo '</div>';
+    }
+    echo '</div>';
 }
 
 /**
@@ -979,6 +1022,8 @@ function afws_enviar_facturas( $order_id, $manual = false ) {
     $fecha_factura = current_time( 'Y-m-d' );
     $errores_cat   = [];
     $hubo_error    = false;
+    $overrides     = afws_overrides_desde_post( $order_id ); // "Secuencia a usar" (opcional) del panel del pedido
+    $usadas_run    = [];
 
     afws_set_meta( $order_id, '_afws_ultimo_intento', time() );
 
@@ -1054,7 +1099,27 @@ function afws_enviar_facturas( $order_id, $manual = false ) {
             continue;
         }
 
-        $secuencia = afws_leer_secuencia_serie( $serie, $cfg['secuencia'] ?? 1 );
+        $sec_config = afws_leer_secuencia_serie( $serie, $cfg['secuencia'] ?? 1 );
+        $secuencia  = $sec_config;
+        $forzada    = (int) ( $overrides[ $cat_id ] ?? 0 );
+
+        if ( $forzada > 0 ) {
+            $num_forz = $serie . '-' . str_pad( $forzada, 9, '0', STR_PAD_LEFT );
+            $otro     = afws_pedido_con_factura( $num_forz, $order_id );
+            if ( $otro || in_array( $forzada, $usadas_run[ $serie ] ?? [], true ) ) {
+                afws_lock_soltar( 'afws_lk_serie_' . sanitize_key( $serie ) );
+                $m = $otro
+                    ? "La secuencia indicada {$forzada} ({$num_forz}) ya está asociada al pedido #{$otro}. No se envió nada."
+                    : "La secuencia indicada {$forzada} ya se usó para otra categoría de este mismo pedido. No se envió nada.";
+                $order->add_order_note( "FWS [{$cat_name}] ✖ {$m}" );
+                $errores_cat[] = "[{$cat_name}] {$m}";
+                $hubo_error    = true;
+                continue;
+            }
+            $secuencia = $forzada;
+            $order->add_order_note( "FWS [{$cat_name}] Se usará la secuencia indicada manualmente: {$forzada} (la configuración tenía {$sec_config})." );
+            afws_log( "Orden #{$order_id} - Cat [{$cat_name}] - Secuencia manual {$forzada} (config: {$sec_config})." );
+        }
 
         $payload = [
             'almacen'              => $cfg['almacen'],
@@ -1115,8 +1180,19 @@ function afws_enviar_facturas( $order_id, $manual = false ) {
 
         if ( $r['estado'] === 'ok' ) {
             $numero = $r['numero'] !== '' ? $r['numero'] : $serie . '-' . str_pad( $secuencia, 9, '0', STR_PAD_LEFT );
+
+            // Si el ERP asignó un número distinto al enviado, la secuencia real es la del ERP
+            $sec_real = afws_secuencia_de_numero( $numero );
+            if ( $sec_real > 0 && $sec_real !== $secuencia ) {
+                $order->add_order_note( "FWS [{$cat_name}] ⚠ Se envió la secuencia {$secuencia} pero el ERP emitió {$numero}. Se sincronizó la próxima secuencia con el ERP." );
+                afws_log( "Orden #{$order_id} - Cat [{$cat_name}] - Enviada {$secuencia}, ERP emitió {$numero}." );
+                $secuencia = $sec_real;
+            }
+
+            // La configuración queda en la siguiente a la realmente emitida
             afws_set_secuencia_serie( $serie, $secuencia + 1 );
             afws_lock_soltar( 'afws_lk_serie_' . sanitize_key( $serie ) );
+            $usadas_run[ $serie ][] = $secuencia;
 
             $facturas_emitidas[] = [
                 'numero'    => $numero,
@@ -1139,12 +1215,14 @@ function afws_enviar_facturas( $order_id, $manual = false ) {
             // No se sabe si el ERP llegó a registrar la factura: se avisa claramente
             $m = "Error de conexión con el ERP: {$r['mensaje']}. Es posible que la factura SÍ se haya registrado: verifique en el ERP (serie {$serie}, secuencia {$secuencia}) antes de reintentar; si existe, use \"Ya se emitió desde el ERP\".";
         } elseif ( $r['duplicado'] ) {
-            // La secuencia ya existe en el ERP: se avanza para no bloquear los siguientes pedidos
-            afws_set_secuencia_serie( $serie, $secuencia + 1 );
-            $m = "La secuencia {$secuencia} de la serie {$serie} ya existe en el ERP (emitida fuera de WooCommerce o en un intento anterior). " .
-                 "Se avanzó la próxima secuencia a " . ( $secuencia + 1 ) . ". Si esa factura corresponde a ESTE pedido, regístrela con \"Ya se emitió desde el ERP\"; " .
-                 "si no, use \"Emitir / Reintentar\". Detalle del ERP: {$r['mensaje']}";
-            afws_log( "Orden #{$order_id} - Cat [{$cat_name}] - Sec {$secuencia} ya registrada en ERP, avanzando secuencia." );
+            // Antes se avanzaba la secuencia automáticamente (+1 en cada intento). Eso provocaba saltos
+            // (ej: configurada 50 y se facturaba la 55), sobre todo cuando el "ya existe" del ERP se
+            // refería a otra cosa (p.ej. el cliente). Ahora NO se toca el contador: el administrador
+            // indica la secuencia correcta en el campo "Secuencia a usar" del pedido.
+            $m = "El ERP indica que algo ya existe (posible secuencia {$secuencia} de la serie {$serie} ya usada). " .
+                 "NO se modificó la secuencia. Verifique en el ERP: si esa factura corresponde a ESTE pedido, regístrela con \"Ya se emitió desde el ERP\"; " .
+                 "si no, escriba la secuencia correcta en \"Secuencia a usar\" del pedido y use \"Emitir / Reintentar\". Detalle del ERP: {$r['mensaje']}";
+            afws_log( "Orden #{$order_id} - Cat [{$cat_name}] - Sec {$secuencia}: ERP reporta duplicado. Secuencia sin cambios." );
         } else {
             $m = $r['mensaje'];
         }
