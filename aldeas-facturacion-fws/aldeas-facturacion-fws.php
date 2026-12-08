@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Aldeas Facturacion FWS
  * Description:  Integración automática con la API FWS (Softarch) para facturación electrónica desde WooCommerce.
- * Version:      2.3.0
+ * Version:      2.4.0
  * Author:       Desarrollo Interno
  * Text Domain:  aldeas-fws
  */
@@ -556,6 +556,14 @@ function afws_display_fields_in_admin( $order ) {
             echo '<br>';
         }
         echo '</div>';
+        // Corrección: si la factura NO existe realmente en el ERP
+        echo '<div style="margin-top:6px;"><button type="button" onclick="document.getElementById(\'afws-fix-' . (int) $oid . '\').style.display=\'block\';var s=document.getElementById(\'afws-fixsec-' . (int) $oid . '\');if(s)s.style.display=\'block\';this.style.display=\'none\';" class="button button-small" style="font-size:11px;color:#555;">🔧 ¿Esta factura NO existe en el ERP? Corregir</button></div>';
+        echo '<div id="afws-fix-' . (int) $oid . '" style="display:none;margin-top:8px;padding:10px;border:1px solid #e0a800;background:#fffde7;font-size:12px;">';
+        echo '<p style="margin:0 0 6px;">Opciones (en <strong>Acciones del pedido</strong> y luego <strong>Actualizar</strong>):</p>';
+        echo '<p style="margin:0 0 6px;">• <strong>Reemitir Factura FWS</strong>: vuelve a enviarla al ERP. Puede indicar abajo la secuencia exacta (ej. la 55 que faltó); vacío = próxima de la configuración.</p>';
+        echo '<p style="margin:0 0 8px;">• <strong>Quitar registro de factura FWS</strong>: no envía nada; el pedido vuelve a "sin facturar" para emitirla o registrarla luego.</p>';
+        echo '</div>';
+        afws_render_secuencia_forzada( $oid, $order, $cats_config, [], true );
 
     // B: parcial
     } elseif ( ! empty( $facturas_parc ) && ! $facturado ) {
@@ -601,12 +609,16 @@ function afws_display_fields_in_admin( $order ) {
  * Se aplica al elegir "Emitir / Reintentar Factura FWS" (o al pasar el pedido a En proceso/Completado)
  * y pulsar Actualizar. Vacío = se usa la próxima secuencia de la configuración.
  */
-function afws_render_secuencia_forzada( $oid, $order, $cats_config, $ya_facturadas = [] ) {
+function afws_render_secuencia_forzada( $oid, $order, $cats_config, $ya_facturadas = [], $para_reemitir = false ) {
     $ok_ids = array_map( 'intval', array_column( $ya_facturadas, 'cat_id' ) );
     $faltan = array_values( array_diff( afws_categorias_del_pedido( $order ), $ok_ids ) );
     if ( empty( $faltan ) ) return;
 
-    echo '<div style="margin-top:8px;padding:10px;border:1px solid #2271b1;background:#f0f6fc;">';
+    // En pedidos ya facturados el bloque va oculto junto al botón "Corregir"
+    $extra = $para_reemitir
+        ? ' id="afws-fixsec-' . (int) $oid . '"'
+        : '';
+    echo '<div' . $extra . ' style="margin-top:8px;padding:10px;border:1px solid #2271b1;background:#f0f6fc;' . ( $para_reemitir ? 'display:none;' : '' ) . '">';
     echo '<p style="margin:0 0 8px;font-size:12px;"><strong>Secuencia a usar (opcional)</strong><br>Déjelo vacío para usar la próxima secuencia de la configuración. Si escribe un número, se enviará con esa secuencia y la configuración pasará a la siguiente (número + 1). Luego elija <em>"Emitir / Reintentar Factura FWS"</em> en Acciones del pedido y pulse Actualizar.</p>';
     wp_nonce_field( 'afws_sec_forzada_' . $oid, 'afws_sec_nonce' );
     foreach ( $faltan as $cat_id ) {
@@ -1267,7 +1279,8 @@ function afws_add_order_action( $actions ) {
     global $theorder;
     $actions['afws_retry'] = 'Emitir / Reintentar Factura FWS';
     if ( is_object( $theorder ) && afws_get_meta( $theorder->get_id(), '_afws_facturado' ) ) {
-        $actions['afws_force'] = 'Reemitir Factura FWS (solo si fue anulada en el ERP)';
+        $actions['afws_force'] = 'Reemitir Factura FWS (solo si fue anulada o NO existe en el ERP)';
+        $actions['afws_unmark'] = 'Quitar registro de factura FWS (no envía nada al ERP)';
     }
     return $actions;
 }
@@ -1320,4 +1333,32 @@ function afws_force_invoice( $order ) {
 
     $order->add_order_note( 'FWS: Reemisión forzada solicitada. Facturas anteriores (se asumen anuladas en el ERP): ' . ( $nums ?: 's/n' ) . '.' );
     afws_enviar_facturas( $oid, true );
+}
+
+/**
+ * Quita el registro local de la factura sin enviar nada al ERP.
+ * Para cuando el plugin la marcó como emitida pero en el ERP no existe.
+ * Las facturas quitadas quedan en el historial (_afws_facturas_anuladas).
+ */
+add_action( 'woocommerce_order_action_afws_unmark', 'afws_unmark_invoice' );
+function afws_unmark_invoice( $order ) {
+    $oid  = $order->get_id();
+    $prev = array_merge(
+        (array) ( afws_get_meta( $oid, '_afws_facturas' )           ?: [] ),
+        (array) ( afws_get_meta( $oid, '_afws_facturas_parciales' ) ?: [] )
+    );
+    $nums = implode( ', ', array_column( $prev, 'numero' ) );
+    $hist = (array) ( afws_get_meta( $oid, '_afws_facturas_anuladas' ) ?: [] );
+    afws_set_meta( $oid, '_afws_facturas_anuladas', array_merge( $hist, $prev ) );
+
+    afws_del_meta( $oid, '_afws_facturado' );
+    afws_del_meta( $oid, '_afws_facturas' );
+    afws_del_meta( $oid, '_afws_facturas_parciales' );
+    // Evita que el cambio de estado al guardar vuelva a facturar automáticamente en este mismo guardado
+    afws_set_meta( $oid, '_afws_ultimo_intento', time() );
+
+    $order->add_order_note( 'FWS: Registro de factura quitado manualmente (' . ( $nums ?: 's/n' ) . '). No se envió nada al ERP. ' .
+        'La secuencia de configuración NO se modificó: ajústela en Ajustes → Facturación FWS si corresponde. ' .
+        'Para emitir de nuevo use "Emitir / Reintentar Factura FWS" (puede indicar la secuencia).' );
+    afws_log( "Orden #{$oid} - Registro de factura quitado manualmente: {$nums}" );
 }
