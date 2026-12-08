@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Aldeas Facturacion FWS
  * Description:  Integración automática con la API FWS (Softarch) para facturación electrónica desde WooCommerce.
- * Version:      2.4.1
+ * Version:      2.5.0
  * Author:       Desarrollo Interno
  * Text Domain:  aldeas-fws
  */
@@ -557,13 +557,6 @@ function afws_display_fields_in_admin( $order ) {
             echo '<br>';
         }
         echo '</div>';
-        // Corrección: si la factura NO existe realmente en el ERP
-        echo '<div style="margin-top:6px;"><button type="button" onclick="document.getElementById(\'afws-fix-' . (int) $oid . '\').style.display=\'block\';var s=document.getElementById(\'afws-fixsec-' . (int) $oid . '\');if(s)s.style.display=\'block\';this.style.display=\'none\';" class="button button-small" style="font-size:11px;color:#555;">🔧 ¿Esta factura NO existe en el ERP? Corregir</button></div>';
-        echo '<div id="afws-fix-' . (int) $oid . '" style="display:none;margin-top:8px;padding:10px;border:1px solid #e0a800;background:#fffde7;font-size:12px;">';
-        echo '<p style="margin:0 0 6px;">Opciones (en <strong>Acciones del pedido</strong> y luego <strong>Actualizar</strong>):</p>';
-        echo '<p style="margin:0 0 6px;">• <strong>Reemitir Factura FWS</strong>: vuelve a enviarla al ERP. Puede indicar abajo la secuencia exacta (ej. la 55 que faltó); vacío = próxima de la configuración.</p>';
-        echo '<p style="margin:0 0 8px;">• <strong>Quitar registro de factura FWS</strong>: no envía nada; el pedido vuelve a "sin facturar" para emitirla o registrarla luego.</p>';
-        echo '</div>';
         afws_render_secuencia_forzada( $oid, $order, $cats_config, [], true );
 
     // B: parcial
@@ -593,7 +586,7 @@ function afws_display_fields_in_admin( $order ) {
             echo '<strong>⚠ Marcado como facturado SIN factura registrada</strong><br>';
             echo '<span style="font-size:12px;">Se marcó con "Marcar pedidos anteriores como facturados"' . ( $sin_envio ? ' el ' . esc_html( $sin_envio ) : ' o con una versión antigua' ) . '. No se envió nada al ERP desde aquí. Si la factura no existe en el ERP, use "Reemitir Factura FWS" (puede indicar la secuencia abajo) o "Quitar registro de factura FWS".</span>';
             echo '</div>';
-            afws_render_secuencia_forzada( $oid, $order, $cats_config );
+            afws_render_secuencia_forzada( $oid, $order, $cats_config, [], true );
             return;
         }
         echo '<div style="background:#eaffea;padding:8px 10px;border-left:4px solid #2ecc71;margin:8px 0;">';
@@ -615,21 +608,24 @@ function afws_display_fields_in_admin( $order ) {
 }
 
 /**
- * Campo opcional "Secuencia a usar" por categoría pendiente.
- * Se aplica al elegir "Emitir / Reintentar Factura FWS" (o al pasar el pedido a En proceso/Completado)
- * y pulsar Actualizar. Vacío = se usa la próxima secuencia de la configuración.
+ * Bloque "Enviar factura al ERP ahora" con el campo opcional "Secuencia a usar" por categoría.
+ * El botón envía en el momento (no hace falta elegir nada en Acciones del pedido) y luego
+ * muestra arriba la respuesta exacta del ERP.
+ * $ya_facturado = true: el pedido figura como facturado → el botón VUELVE a emitir (pide confirmación).
  */
-function afws_render_secuencia_forzada( $oid, $order, $cats_config, $ya_facturadas = [], $para_reemitir = false ) {
+function afws_render_secuencia_forzada( $oid, $order, $cats_config, $ya_facturadas = [], $ya_facturado = false ) {
     $ok_ids = array_map( 'intval', array_column( $ya_facturadas, 'cat_id' ) );
     $faltan = array_values( array_diff( afws_categorias_del_pedido( $order ), $ok_ids ) );
     if ( empty( $faltan ) ) return;
 
-    // En pedidos ya facturados el bloque va oculto junto al botón "Corregir"
-    $extra = $para_reemitir
-        ? ' id="afws-fixsec-' . (int) $oid . '"'
-        : '';
-    echo '<div' . $extra . ' style="margin-top:8px;padding:10px;border:1px solid #2271b1;background:#f0f6fc;' . ( $para_reemitir ? 'display:none;' : '' ) . '">';
-    echo '<p style="margin:0 0 8px;font-size:12px;"><strong>Secuencia a usar (opcional)</strong><br>Déjelo vacío para usar la próxima secuencia de la configuración. Si escribe un número, se enviará con esa secuencia. Si es mayor que la de configuración, la configuración pasa a número + 1; si es menor (cubrir un hueco, ej. 55), la configuración no retrocede. Luego elija <em>"Emitir / Reintentar Factura FWS"</em> en Acciones del pedido y pulse Actualizar.</p>';
+    $color = $ya_facturado ? '#e0a800' : '#2271b1';
+    $fondo = $ya_facturado ? '#fffde7' : '#f0f6fc';
+    echo '<div style="margin-top:8px;padding:10px;border:1px solid ' . $color . ';background:' . $fondo . ';">';
+    if ( $ya_facturado ) {
+        echo '<p style="margin:0 0 8px;font-size:12px;"><strong>¿La factura NO existe en el ERP? Volver a emitir</strong><br>Escriba la secuencia que corresponde (ej. 55) o déjelo vacío para usar la próxima de la configuración, y pulse <strong>"Volver a emitir factura en el ERP"</strong>. La factura registrada aquí pasa al historial de anuladas.<br><span style="color:#a00;">⚠ Hágalo solo si en el ERP NO existe ninguna factura de este pedido, o se duplicará.</span></p>';
+    } else {
+        echo '<p style="margin:0 0 8px;font-size:12px;"><strong>Enviar factura al ERP</strong><br>Escriba la secuencia que corresponde (opcional; vacío = próxima de la configuración) y pulse <strong>"Enviar factura al ERP ahora"</strong>. Si usa un número menor al de la configuración (cubrir un hueco), la configuración no retrocede.</p>';
+    }
     wp_nonce_field( 'afws_sec_forzada_' . $oid, 'afws_sec_nonce' );
     foreach ( $faltan as $cat_id ) {
         $cfg = $cats_config[ $cat_id ] ?? null;
@@ -642,6 +638,13 @@ function afws_render_secuencia_forzada( $oid, $order, $cats_config, $ya_facturad
         echo '<input type="number" min="1" name="afws_secuencia_forzada[' . esc_attr( $cat_id ) . ']" placeholder="' . esc_attr( $prox ) . '" style="width:100%;">';
         echo '</div>';
     }
+    echo '<input type="hidden" name="afws_order_id_envio" value="' . (int) $oid . '">';
+    if ( $ya_facturado ) {
+        echo '<button type="submit" name="afws_enviar_ahora" value="reemitir" class="button button-primary" onclick="return confirm(\'Se VOLVERÁ a enviar la factura de este pedido al ERP. Confirme que en el ERP NO existe ninguna factura de este pedido. ¿Continuar?\');">Volver a emitir factura en el ERP</button>';
+    } else {
+        echo '<button type="submit" name="afws_enviar_ahora" value="emitir" class="button button-primary">Enviar factura al ERP ahora</button>';
+    }
+    echo '<p style="margin:6px 0 0;font-size:11px;color:#666;">Solo se envía la factura; otros cambios sin guardar del pedido no se guardan con este botón.</p>';
     echo '</div>';
 }
 
@@ -678,6 +681,67 @@ function afws_render_marcar_erp( $oid, $order, $cats_config, $ya_facturadas = []
     }
     echo '<input type="submit" name="afws_marcar_facturada" value="Registrar como emitida en ERP" class="button button-primary button-small">';
     echo '</div>';
+}
+
+// Botón "Enviar factura al ERP ahora" / "Volver a emitir" (corre en admin_init, antes del guardado del pedido)
+add_action( 'admin_init', 'afws_procesar_enviar_ahora' );
+function afws_procesar_enviar_ahora() {
+    if ( empty( $_POST['afws_enviar_ahora'] ) ) return;
+    if ( ! current_user_can( 'manage_woocommerce' ) ) return;
+    $oid = (int) ( $_POST['afws_order_id_envio'] ?? 0 );
+    if ( ! $oid || ! wp_verify_nonce( $_POST['afws_sec_nonce'] ?? '', 'afws_sec_forzada_' . $oid ) ) return;
+    $order = wc_get_order( $oid );
+    if ( ! $order ) return;
+
+    $volver = function ( $tipo, $msg ) use ( $order ) {
+        set_transient( 'afws_aviso_' . get_current_user_id(), [ 'tipo' => $tipo, 'msg' => $msg ], 120 );
+        wp_safe_redirect( $order->get_edit_order_url() );
+        exit;
+    };
+
+    if ( ! in_array( $order->get_status(), [ 'processing', 'completed' ], true ) ) {
+        $volver( 'error', 'No se envió: el pedido está en estado "' . wc_get_order_status_name( $order->get_status() ) . '". Páselo a En proceso o Completado primero.' );
+    }
+
+    $antes = array_column( (array) ( afws_get_meta( $oid, '_afws_facturas' ) ?: [] ), 'numero' );
+
+    if ( $_POST['afws_enviar_ahora'] === 'reemitir' && afws_get_meta( $oid, '_afws_facturado' ) ) {
+        // Igual que "Reemitir": la factura registrada pasa al historial y se envía de nuevo
+        $prev = (array) ( afws_get_meta( $oid, '_afws_facturas' ) ?: [] );
+        $hist = (array) ( afws_get_meta( $oid, '_afws_facturas_anuladas' ) ?: [] );
+        afws_set_meta( $oid, '_afws_facturas_anuladas', array_merge( $hist, $prev ) );
+        afws_del_meta( $oid, '_afws_facturado' );
+        afws_del_meta( $oid, '_afws_facturas' );
+        afws_del_meta( $oid, '_afws_facturas_parciales' );
+        afws_del_meta( $oid, '_afws_marcado_sin_envio' );
+        $order->add_order_note( 'FWS: "Volver a emitir" solicitado. Factura anterior pasada a historial: ' . ( $antes ? implode( ', ', $antes ) : 's/n' ) . '.' );
+    } else {
+        $order->add_order_note( 'FWS: "Enviar factura al ERP ahora" solicitado.' );
+    }
+
+    afws_del_meta( $oid, '_afws_ultima_respuesta' );
+    afws_enviar_facturas( $oid, true );
+
+    $resp  = (string) afws_get_meta( $oid, '_afws_ultima_respuesta' );
+    $err   = (string) afws_get_meta( $oid, '_afws_ultimo_error' );
+    $nums  = array_column( (array) ( afws_get_meta( $oid, '_afws_facturas' ) ?: afws_get_meta( $oid, '_afws_facturas_parciales' ) ?: [] ), 'numero' );
+    if ( $resp === '' ) {
+        $volver( 'error', 'NO se envió nada al ERP. ' . ( $err ?: 'Revise las notas del pedido para ver el motivo.' ) );
+    }
+    if ( afws_get_meta( $oid, '_afws_facturado' ) ) {
+        $volver( 'ok', 'El ERP CONFIRMÓ la factura: ' . implode( ', ', $nums ) . ". Verifíquela en el ERP.\n\n" . $resp );
+    }
+    $volver( 'error', "El ERP NO confirmó la factura.\n" . ( $err ? $err . "\n\n" : '' ) . $resp );
+}
+
+add_action( 'admin_notices', 'afws_mostrar_aviso_envio' );
+function afws_mostrar_aviso_envio() {
+    $k = 'afws_aviso_' . get_current_user_id();
+    $a = get_transient( $k );
+    if ( ! $a ) return;
+    delete_transient( $k );
+    $cls = $a['tipo'] === 'ok' ? 'notice-success' : 'notice-error';
+    echo '<div class="notice ' . $cls . '"><p><strong>Facturación FWS:</strong><br>' . nl2br( esc_html( $a['msg'] ) ) . '</p></div>';
 }
 
 // Procesar registro manual (corre en admin_init, antes del guardado del pedido)
@@ -1046,6 +1110,7 @@ function afws_enviar_facturas( $order_id, $manual = false ) {
     $hubo_error    = false;
     $overrides     = afws_overrides_desde_post( $order_id ); // "Secuencia a usar" (opcional) del panel del pedido
     $usadas_run    = [];
+    $respuestas_run = [];
 
     afws_set_meta( $order_id, '_afws_ultimo_intento', time() );
 
@@ -1198,7 +1263,9 @@ function afws_enviar_facturas( $order_id, $manual = false ) {
 
         $resp = afws_post_venta( $payload );
         $r    = afws_interpretar_respuesta( $resp );
-        afws_log( "Orden #{$order_id} - Cat [{$cat_name}] - Respuesta: " . ( is_wp_error( $resp ) ? $resp->get_error_message() : wp_remote_retrieve_body( $resp ) ) );
+        $resp_txt = is_wp_error( $resp ) ? 'Error de conexión: ' . $resp->get_error_message() : 'HTTP ' . wp_remote_retrieve_response_code( $resp ) . ' – ' . wp_remote_retrieve_body( $resp );
+        afws_log( "Orden #{$order_id} - Cat [{$cat_name}] - Respuesta: " . $resp_txt );
+        $respuestas_run[] = "[{$cat_name}] Secuencia enviada: {$secuencia}. Respuesta del ERP: " . substr( $resp_txt, 0, 600 );
 
         if ( $r['estado'] === 'ok' && trim( $r['numero'] ) === '' ) {
             // Antes se inventaba el número (serie + secuencia) y el pedido quedaba "facturado"
@@ -1268,6 +1335,10 @@ function afws_enviar_facturas( $order_id, $manual = false ) {
         afws_log( "Orden #{$order_id} - Cat [{$cat_name}] - Error: {$m}" );
         $errores_cat[] = "[{$cat_name}] {$m}";
     } // end foreach
+
+    if ( ! empty( $respuestas_run ) ) {
+        afws_set_meta( $order_id, '_afws_ultima_respuesta', '(' . current_time( 'Y-m-d H:i' ) . ")\n" . implode( "\n", $respuestas_run ) );
+    }
 
     // Se intentó la emisión: el flag de "por emitir" ya no aplica
     afws_del_meta( $order_id, '_afws_pendiente_emision' );
