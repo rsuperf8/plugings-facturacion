@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Aldeas Facturacion FWS
  * Description:  Integración automática con la API FWS (Softarch) para facturación electrónica desde WooCommerce.
- * Version:      2.7.0
+ * Version:      2.8.0
  * Author:       Desarrollo Interno
  * Text Domain:  aldeas-fws
  */
@@ -131,6 +131,14 @@ function afws_set_secuencia_serie( $serie, $nueva ) {
         if ( ( $cfg['serie'] ?? '' ) === $serie ) $cats[ $id ]['secuencia'] = (int) $nueva;
     }
     update_option( 'afws_categorias', $cats );
+}
+
+/** Máximo de números ocupados seguidos que el envío automático salta buscando uno libre. */
+if ( ! defined( 'AFWS_MAX_SALTOS' ) ) define( 'AFWS_MAX_SALTOS', 10 );
+
+/** true solo si el ERP dice que el NÚMERO DE DOCUMENTO ya existe (no otros "ya existe"). */
+function afws_es_numero_ya_registrado( $mensaje ) {
+    return (bool) preg_match( '/n[uú]mero\s+de\s+documento\s+ya\s+(est[aá]\s+)?registrad/iu', (string) $mensaje );
 }
 
 /** Extrae la secuencia de un número de factura "XXX-XXX-000000055" → 55 (0 si no se puede). */
@@ -1395,13 +1403,35 @@ function afws_enviar_facturas( $order_id, $manual = false ) {
             ] ],
         ];
 
-        afws_log( "Orden #{$order_id} - Cat [{$cat_name}] - Sec {$secuencia} - Payload: " . wp_json_encode( $payload ) );
+        // Envío. Si el ERP responde EXACTAMENTE "Número de documento ya registrado" (el número ya
+        // existe en el ERP, p.ej. emitido directamente allí) y la secuencia NO la escribió el
+        // administrador, se prueba con la siguiente, hasta AFWS_MAX_SALTOS veces. Ese mensaje no crea
+        // nada en el ERP, así que no se pierde ningún número libre. Cualquier otro error se detiene.
+        $saltadas = [];
+        for ( $intento = 0; ; $intento++ ) {
+            $payload['secuencia'] = $secuencia;
+            afws_log( "Orden #{$order_id} - Cat [{$cat_name}] - Sec {$secuencia} - Payload: " . wp_json_encode( $payload ) );
 
-        $resp = afws_post_venta( $payload );
-        $r    = afws_interpretar_respuesta( $resp );
-        $resp_txt = is_wp_error( $resp ) ? 'Error de conexión: ' . $resp->get_error_message() : 'HTTP ' . wp_remote_retrieve_response_code( $resp ) . ' – ' . wp_remote_retrieve_body( $resp );
-        afws_log( "Orden #{$order_id} - Cat [{$cat_name}] - Respuesta: " . $resp_txt );
-        $respuestas_run[] = "[{$cat_name}] Secuencia enviada: {$secuencia}. Respuesta del ERP: " . substr( $resp_txt, 0, 600 );
+            $resp = afws_post_venta( $payload );
+            $r    = afws_interpretar_respuesta( $resp );
+            $resp_txt = is_wp_error( $resp ) ? 'Error de conexión: ' . $resp->get_error_message() : 'HTTP ' . wp_remote_retrieve_response_code( $resp ) . ' – ' . wp_remote_retrieve_body( $resp );
+            afws_log( "Orden #{$order_id} - Cat [{$cat_name}] - Respuesta: " . $resp_txt );
+            $respuestas_run[] = "[{$cat_name}] Secuencia enviada: {$secuencia}. Respuesta del ERP: " . substr( $resp_txt, 0, 600 );
+
+            $numero_ocupado = $r['estado'] === 'error' && afws_es_numero_ya_registrado( $r['mensaje'] );
+            if ( ! $numero_ocupado || $forzada > 0 || $serie_manual || $intento >= AFWS_MAX_SALTOS - 1 ) break;
+
+            $saltadas[] = $secuencia;
+            afws_log( "Orden #{$order_id} - Cat [{$cat_name}] - Sec {$secuencia} ya existe en el ERP; se prueba con " . ( $secuencia + 1 ) . '.' );
+            $secuencia++;
+        }
+        if ( $saltadas ) {
+            $order->add_order_note( "FWS [{$cat_name}] ⚠ Los números " . implode( ', ', $saltadas ) . " de la serie {$serie} ya existían en el ERP (emitidos fuera de la web). Se usó el siguiente libre: {$secuencia}." );
+            if ( $r['estado'] !== 'ok' ) {
+                // No se encontró número libre: dejar la configuración después del último comprobado como ocupado
+                afws_set_secuencia_serie( $serie, $numero_ocupado ? $secuencia + 1 : $secuencia );
+            }
+        }
 
         if ( $r['estado'] === 'ok' && trim( $r['numero'] ) === '' ) {
             // Antes se inventaba el número (serie + secuencia) y el pedido quedaba "facturado"
@@ -1462,6 +1492,14 @@ function afws_enviar_facturas( $order_id, $manual = false ) {
         } elseif ( $r['estado'] === 'conexion' ) {
             // No se sabe si el ERP llegó a registrar la factura: se avisa claramente
             $m = "Error de conexión con el ERP: {$r['mensaje']}. Es posible que la factura SÍ se haya registrado: verifique en el ERP (serie {$serie}, secuencia {$secuencia}) antes de reintentar; si existe, use \"Ya se emitió desde el ERP\".";
+        } elseif ( afws_es_numero_ya_registrado( $r['mensaje'] ) ) {
+            if ( $forzada > 0 || $serie_manual ) {
+                $m = "El número {$serie}-" . str_pad( $secuencia, 9, '0', STR_PAD_LEFT ) . " YA EXISTE en el ERP. Si corresponde a este pedido, regístrelo con \"Ya se emitió desde el ERP\"; si no, escriba otra secuencia. No se modificó la configuración.";
+            } else {
+                $m = 'Se probaron ' . ( count( $saltadas ) + 1 ) . " números seguidos de la serie {$serie} (hasta el {$secuencia}) y TODOS ya existen en el ERP. " .
+                     'La próxima secuencia de configuración quedó en ' . afws_leer_secuencia_serie( $serie ) . '. Revise en el ERP cuál es la última factura emitida y ajústela en Ajustes → Facturación FWS; luego use "Enviar factura al ERP ahora".';
+            }
+            afws_log( "Orden #{$order_id} - Cat [{$cat_name}] - {$m}" );
         } elseif ( $r['duplicado'] ) {
             // Antes se avanzaba la secuencia automáticamente (+1 en cada intento). Eso provocaba saltos
             // (ej: configurada 50 y se facturaba la 55), sobre todo cuando el "ya existe" del ERP se
