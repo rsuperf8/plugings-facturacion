@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Aldeas Facturacion FWS
  * Description:  Integración automática con la API FWS (Softarch) para facturación electrónica desde WooCommerce.
- * Version:      2.6.0
+ * Version:      2.7.0
  * Author:       Desarrollo Interno
  * Text Domain:  aldeas-fws
  */
@@ -150,6 +150,29 @@ function afws_overrides_sin_actualizar_config( $order_id ) {
     $out = [];
     foreach ( array_keys( $_POST['afws_secuencia_forzada'] ) as $cat_id ) {
         if ( ! in_array( (int) $cat_id, $marcadas, true ) ) $out[] = (int) $cat_id;
+    }
+    return $out;
+}
+
+/** Valida una serie con formato XXX-XXX (ej. 008-010). Devuelve '' si no es válida. */
+function afws_serie_valida( $serie ) {
+    $serie = trim( (string) $serie );
+    return preg_match( '/^\d{3}-\d{3}$/', $serie ) ? $serie : '';
+}
+
+/**
+ * Series escritas a mano en el panel del pedido ("Serie a usar", opcional).
+ * Devuelve [ cat_id => serie ] (serie '' = formato inválido, para avisar).
+ */
+function afws_series_desde_post( $order_id ) {
+    if ( empty( $_POST['afws_serie_forzada'] ) || ! is_array( $_POST['afws_serie_forzada'] ) ) return [];
+    if ( ! current_user_can( 'manage_woocommerce' ) ) return [];
+    if ( ! wp_verify_nonce( $_POST['afws_sec_nonce'] ?? '', 'afws_sec_forzada_' . (int) $order_id ) ) return [];
+    $out = [];
+    foreach ( $_POST['afws_serie_forzada'] as $cat_id => $serie ) {
+        $serie = trim( sanitize_text_field( wp_unslash( $serie ) ) );
+        if ( $serie === '' ) continue;
+        $out[ (int) $cat_id ] = afws_serie_valida( $serie );
     }
     return $out;
 }
@@ -667,6 +690,8 @@ function afws_render_secuencia_forzada( $oid, $order, $cats_config, $ya_facturad
         echo '<div style="margin-bottom:6px;">';
         echo '<label style="font-size:12px;display:block;margin-bottom:3px;"><strong>' . esc_html( $cat_name ) . '</strong> – Serie ' . esc_html( $cfg['serie'] ) . ' – próxima en configuración: <strong>' . (int) $prox . '</strong></label>';
         echo '<input type="number" min="1" name="afws_secuencia_forzada[' . esc_attr( $cat_id ) . ']" placeholder="' . esc_attr( $prox ) . '" style="width:100%;">';
+        echo '<input type="text" name="afws_serie_forzada[' . esc_attr( $cat_id ) . ']" placeholder="Serie a usar (opcional, ej. ' . esc_attr( $cfg['serie'] ) . ')" pattern="\d{3}-\d{3}" title="Formato XXX-XXX, ej. 008-010" style="width:100%;margin-top:4px;">';
+        echo '<span style="font-size:11px;color:#666;display:block;">Serie vacía = ' . esc_html( $cfg['serie'] ) . '. Si escribe otra serie, la secuencia es obligatoria y NO se modifica ninguna secuencia de configuración.</span>';
         echo '<label style="font-size:11px;display:block;margin-top:3px;"><input type="checkbox" name="afws_sec_actualizar_config[' . esc_attr( $cat_id ) . ']" value="1" checked> Actualizar la configuración a número + 1 (desmarque solo si está cubriendo un número antiguo que faltó)</label>';
         echo '</div>';
     }
@@ -708,7 +733,8 @@ function afws_render_marcar_erp( $oid, $order, $cats_config, $ya_facturadas = []
         echo '<div style="margin-bottom:8px;">';
         echo '<label style="font-size:12px;display:block;margin-bottom:3px;"><strong>' . esc_html( $cat_name ) . '</strong> – Serie: ' . esc_html( $cfg['serie'] ) . '</label>';
         echo '<input type="number" min="1" name="afws_secuencia_manual[' . esc_attr( $cat_id ) . ']" placeholder="Secuencia en el ERP (vacío = no aplica)" style="width:100%;">';
-        echo '<input type="hidden" name="afws_serie_manual[' . esc_attr( $cat_id ) . ']" value="' . esc_attr( $cfg['serie'] ) . '">';
+        echo '<input type="text" name="afws_serie_manual[' . esc_attr( $cat_id ) . ']" value="' . esc_attr( $cfg['serie'] ) . '" pattern="\d{3}-\d{3}" title="Formato XXX-XXX, ej. 008-010" style="width:100%;margin-top:4px;">';
+        echo '<span style="font-size:11px;color:#666;">Serie (cámbiela solo si la factura del ERP tiene otra serie; en ese caso no se modifica ninguna secuencia).</span>';
         echo '</div>';
     }
     echo '<input type="submit" name="afws_marcar_facturada" value="Registrar como emitida en ERP" class="button button-primary button-small">';
@@ -806,8 +832,11 @@ function afws_procesar_marcar_facturada() {
         if ( ! $secuencia || ! isset( $cats_config[ $cat_id ] ) ) continue;
         if ( in_array( $cat_id, $ya_ok, true ) ) continue;
 
-        // La serie siempre sale de la configuración, no del formulario
-        $serie    = $cats_config[ $cat_id ]['serie'];
+        // Serie: la configurada, salvo que se escriba otra válida (en ese caso no se toca ninguna secuencia)
+        $serie        = $cats_config[ $cat_id ]['serie'];
+        $serie_form   = afws_serie_valida( sanitize_text_field( wp_unslash( $series[ $cat_id ] ?? '' ) ) );
+        $serie_manual = $serie_form !== '' && $serie_form !== $serie;
+        if ( $serie_manual ) $serie = $serie_form;
         $num      = $serie . '-' . str_pad( $secuencia, 9, '0', STR_PAD_LEFT );
         $term     = get_term( $cat_id, 'product_cat' );
         $cat_name = $term && ! is_wp_error( $term ) ? $term->name : 'Cat #' . $cat_id;
@@ -832,9 +861,11 @@ function afws_procesar_marcar_facturada() {
         $nuevas++;
         $order->add_order_note( "FWS [{$cat_name}] ✔ Factura registrada manualmente desde el ERP: {$num}" );
 
-        // Si el ERP ya usó esa secuencia, el contador debe pasar a la siguiente
-        $actual = afws_leer_secuencia_serie( $serie, $cats_config[ $cat_id ]['secuencia'] ?? 1 );
-        if ( $secuencia >= $actual ) afws_set_secuencia_serie( $serie, $secuencia + 1 );
+        // Si el ERP ya usó esa secuencia, el contador debe pasar a la siguiente (no con serie manual)
+        if ( ! $serie_manual ) {
+            $actual = afws_leer_secuencia_serie( $serie, $cats_config[ $cat_id ]['secuencia'] ?? 1 );
+            if ( $secuencia >= $actual ) afws_set_secuencia_serie( $serie, $secuencia + 1 );
+        }
     }
 
     if ( $nuevas === 0 ) return;
@@ -1187,6 +1218,7 @@ function afws_enviar_facturas( $order_id, $manual = false ) {
     $hubo_error    = false;
     $overrides     = afws_overrides_desde_post( $order_id ); // "Secuencia a usar" (opcional) del panel del pedido
     $no_mover_cfg  = afws_overrides_sin_actualizar_config( $order_id );
+    $series_ovr    = afws_series_desde_post( $order_id ); // "Serie a usar" (opcional): no altera ninguna secuencia
     $usadas_run    = [];
     $respuestas_run = [];
 
@@ -1254,8 +1286,32 @@ function afws_enviar_facturas( $order_id, $manual = false ) {
         $total_iva            = round( $total_iva,            2 );
         $total_grupo          = round( $subtotal_imponible + $subtotal_noimponible + $total_iva, 2 );
 
+        // Serie manual (opcional): se usa solo para este envío y NO altera ninguna secuencia de configuración
+        $serie        = $cfg['serie'];
+        $serie_manual = false;
+        if ( array_key_exists( (int) $cat_id, $series_ovr ) ) {
+            $sm = $series_ovr[ (int) $cat_id ];
+            $m  = '';
+            if ( $sm === '' ) {
+                $m = 'La serie escrita no tiene el formato correcto (debe ser XXX-XXX, ej. 008-010). No se envió nada.';
+            } elseif ( (int) ( $overrides[ $cat_id ] ?? 0 ) <= 0 ) {
+                $m = "Indicó la serie {$sm} pero no la secuencia. Con una serie manual la secuencia es obligatoria. No se envió nada.";
+            }
+            if ( $m !== '' ) {
+                $order->add_order_note( "FWS [{$cat_name}] ✖ {$m}" );
+                $errores_cat[] = "[{$cat_name}] {$m}";
+                $hubo_error    = true;
+                continue;
+            }
+            if ( $sm !== $serie ) {
+                $serie        = $sm;
+                $serie_manual = true;
+                $order->add_order_note( "FWS [{$cat_name}] Se usará la serie indicada manualmente: {$sm} (configurada: {$cfg['serie']}). No se modificará ninguna secuencia de configuración." );
+                afws_log( "Orden #{$order_id} - Cat [{$cat_name}] - Serie manual {$sm} (config: {$cfg['serie']})." );
+            }
+        }
+
         // Lock por SERIE: dos pedidos simultáneos no pueden tomar la misma secuencia
-        $serie = $cfg['serie'];
         if ( ! afws_lock_tomar( 'afws_lk_serie_' . sanitize_key( $serie ), 20 ) ) {
             $m = "La serie {$serie} está ocupada por otro proceso. Reintente en un momento.";
             $order->add_order_note( "FWS [{$cat_name}] ✖ {$m}" );
@@ -1282,7 +1338,9 @@ function afws_enviar_facturas( $order_id, $manual = false ) {
                 continue;
             }
             $secuencia = $forzada;
-            $order->add_order_note( "FWS [{$cat_name}] Se usará la secuencia indicada manualmente: {$forzada} (la configuración tenía {$sec_config})." );
+            $order->add_order_note( $serie_manual
+                ? "FWS [{$cat_name}] Se usará la secuencia indicada manualmente: {$forzada} con la serie {$serie}."
+                : "FWS [{$cat_name}] Se usará la secuencia indicada manualmente: {$forzada} (la configuración tenía {$sec_config})." );
             afws_log( "Orden #{$order_id} - Cat [{$cat_name}] - Secuencia manual {$forzada} (config: {$sec_config})." );
         }
 
@@ -1368,7 +1426,9 @@ function afws_enviar_facturas( $order_id, $manual = false ) {
             //   salvo que el administrador desmarcara la casilla para cubrir un hueco antiguo.
             $sec_actual = afws_leer_secuencia_serie( $serie, $cfg['secuencia'] ?? 1 );
             $fue_manual = $forzada > 0;
-            if ( $fue_manual && in_array( (int) $cat_id, $no_mover_cfg, true ) ) {
+            if ( $serie_manual ) {
+                $order->add_order_note( "FWS [{$cat_name}] Emitida con serie manual {$serie}: no se modificó ninguna secuencia de configuración." );
+            } elseif ( $fue_manual && in_array( (int) $cat_id, $no_mover_cfg, true ) ) {
                 $order->add_order_note( "FWS [{$cat_name}] Secuencia {$secuencia} usada para cubrir un hueco; la configuración se mantiene en {$sec_actual} (casilla desmarcada)." );
             } else {
                 afws_set_secuencia_serie( $serie, $secuencia + 1 );
@@ -1376,7 +1436,7 @@ function afws_enviar_facturas( $order_id, $manual = false ) {
                     $order->add_order_note( "FWS [{$cat_name}] Próxima secuencia de configuración actualizada de {$sec_actual} a " . ( $secuencia + 1 ) . '.' );
                 }
             }
-            update_option( 'afws_ultima_emitida_' . sanitize_key( $serie ), $numero . ' (pedido #' . $order->get_order_number() . ', ' . current_time( 'Y-m-d H:i' ) . ')', false );
+            if ( ! $serie_manual ) update_option( 'afws_ultima_emitida_' . sanitize_key( $serie ), $numero . ' (pedido #' . $order->get_order_number() . ', ' . current_time( 'Y-m-d H:i' ) . ')', false );
             afws_lock_soltar( 'afws_lk_serie_' . sanitize_key( $serie ) );
             $usadas_run[ $serie ][] = $secuencia;
 
