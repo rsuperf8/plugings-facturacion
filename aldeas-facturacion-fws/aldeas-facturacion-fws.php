@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Aldeas Facturacion FWS
  * Description:  Integración automática con la API FWS (Softarch) para facturación electrónica desde WooCommerce.
- * Version:      2.5.0
+ * Version:      2.6.0
  * Author:       Desarrollo Interno
  * Text Domain:  aldeas-fws
  */
@@ -90,7 +90,11 @@ function afws_lock_tomar( $name, $intentos = 1 ) {
         $t = (int) $wpdb->get_var( $wpdb->prepare( "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s", $name ) );
         if ( $t && ( time() - $t ) > 90 ) {
             $wpdb->delete( $wpdb->options, [ 'option_name' => $name ] );
-            continue;
+            $ok = $wpdb->query( $wpdb->prepare(
+                "INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, 'no')",
+                $name, (string) time()
+            ) );
+            if ( $ok ) return true;
         }
         if ( $i < $intentos - 1 ) usleep( 250000 );
     }
@@ -138,6 +142,18 @@ function afws_secuencia_de_numero( $numero ) {
  * Secuencias indicadas manualmente por el administrador en el panel del pedido
  * ("Secuencia a usar", opcional). Devuelve [ cat_id => secuencia ] solo con valores > 0.
  */
+/** Categorías en las que el administrador pidió NO mover la configuración (cubrir un hueco antiguo). */
+function afws_overrides_sin_actualizar_config( $order_id ) {
+    if ( empty( $_POST['afws_secuencia_forzada'] ) || ! is_array( $_POST['afws_secuencia_forzada'] ) ) return [];
+    if ( ! wp_verify_nonce( $_POST['afws_sec_nonce'] ?? '', 'afws_sec_forzada_' . (int) $order_id ) ) return [];
+    $marcadas = array_map( 'intval', array_keys( (array) ( $_POST['afws_sec_actualizar_config'] ?? [] ) ) );
+    $out = [];
+    foreach ( array_keys( $_POST['afws_secuencia_forzada'] ) as $cat_id ) {
+        if ( ! in_array( (int) $cat_id, $marcadas, true ) ) $out[] = (int) $cat_id;
+    }
+    return $out;
+}
+
 function afws_overrides_desde_post( $order_id ) {
     if ( empty( $_POST['afws_secuencia_forzada'] ) || ! is_array( $_POST['afws_secuencia_forzada'] ) ) return [];
     if ( ! current_user_can( 'manage_woocommerce' ) ) return [];
@@ -274,11 +290,24 @@ function afws_settings_page() {
     // Actualizar secuencias por serie (antes de leer los valores que se muestran)
     if ( isset( $_POST['afws_sec_serie_save'] ) ) {
         check_admin_referer( 'afws_sec_serie' );
-        foreach ( (array) ( $_POST['afws_sec_serie_val'] ?? [] ) as $serie => $val ) {
-            $serie = sanitize_text_field( wp_unslash( $serie ) );
-            if ( (int) $val > 0 ) afws_set_secuencia_serie( $serie, (int) $val );
+        $orig     = (array) ( $_POST['afws_sec_serie_orig'] ?? [] );
+        $cambios  = [];
+        $avisos   = [];
+        foreach ( (array) ( $_POST['afws_sec_serie_val'] ?? [] ) as $serie_raw => $val ) {
+            $serie = sanitize_text_field( wp_unslash( $serie_raw ) );
+            $val   = (int) $val;
+            $antes = (int) ( $orig[ $serie_raw ] ?? 0 );
+            if ( $val <= 0 || $val === $antes ) continue; // no se tocó: no se sobrescribe
+            $actual = afws_leer_secuencia_serie( $serie );
+            if ( $antes && $actual !== $antes ) {
+                $avisos[] = "Serie {$serie}: mientras la página estaba abierta la secuencia cambió de {$antes} a {$actual} (se emitieron facturas). Se guardó {$val} igualmente porque usted la modificó.";
+            }
+            afws_set_secuencia_serie( $serie, $val );
+            afws_log( "Configuración: secuencia de la serie {$serie} cambiada manualmente de {$actual} a {$val}." );
+            $cambios[] = "{$serie} → {$val}";
         }
-        echo '<div class="notice notice-success"><p><strong>Secuencias actualizadas.</strong></p></div>';
+        echo '<div class="notice notice-success"><p><strong>' . ( $cambios ? 'Secuencias actualizadas: ' . esc_html( implode( ', ', $cambios ) ) : 'No se cambió ninguna secuencia.' ) . '</strong></p></div>';
+        foreach ( $avisos as $a ) echo '<div class="notice notice-warning"><p>' . esc_html( $a ) . '</p></div>';
     }
 
     // Marcar pedidos antiguos como facturados
@@ -464,7 +493,9 @@ function afws_settings_page() {
                 ?>
                 <tr>
                     <td><strong><?= esc_html( $serie ) ?></strong></td>
-                    <td><input type="number" name="afws_sec_serie_val[<?= esc_attr( $serie ) ?>]" value="<?= esc_attr( $sec ) ?>" style="width:100px;"></td>
+                    <td><input type="number" name="afws_sec_serie_val[<?= esc_attr( $serie ) ?>]" value="<?= esc_attr( $sec ) ?>" style="width:100px;">
+                        <input type="hidden" name="afws_sec_serie_orig[<?= esc_attr( $serie ) ?>]" value="<?= esc_attr( $sec ) ?>">
+                        <?php $ult = get_option( 'afws_ultima_emitida_' . sanitize_key( $serie ), '' ); if ( $ult ) : ?><br><small>Última emitida desde la web: <?= esc_html( $ult ) ?></small><?php endif; ?></td>
                     <td><small><?= esc_html( implode( ', ', $nombres ) ) ?></small></td>
                 </tr>
                 <?php endforeach; ?>
@@ -624,7 +655,7 @@ function afws_render_secuencia_forzada( $oid, $order, $cats_config, $ya_facturad
     if ( $ya_facturado ) {
         echo '<p style="margin:0 0 8px;font-size:12px;"><strong>¿La factura NO existe en el ERP? Volver a emitir</strong><br>Escriba la secuencia que corresponde (ej. 55) o déjelo vacío para usar la próxima de la configuración, y pulse <strong>"Volver a emitir factura en el ERP"</strong>. La factura registrada aquí pasa al historial de anuladas.<br><span style="color:#a00;">⚠ Hágalo solo si en el ERP NO existe ninguna factura de este pedido, o se duplicará.</span></p>';
     } else {
-        echo '<p style="margin:0 0 8px;font-size:12px;"><strong>Enviar factura al ERP</strong><br>Escriba la secuencia que corresponde (opcional; vacío = próxima de la configuración) y pulse <strong>"Enviar factura al ERP ahora"</strong>. Si usa un número menor al de la configuración (cubrir un hueco), la configuración no retrocede.</p>';
+        echo '<p style="margin:0 0 8px;font-size:12px;"><strong>Enviar factura al ERP</strong><br>Escriba la secuencia que corresponde (opcional; vacío = próxima de la configuración) y pulse <strong>"Enviar factura al ERP ahora"</strong>. Al usar un número, la configuración pasa a ese número + 1 para que las siguientes facturas automáticas sigan desde ahí.</p>';
     }
     wp_nonce_field( 'afws_sec_forzada_' . $oid, 'afws_sec_nonce' );
     foreach ( $faltan as $cat_id ) {
@@ -636,6 +667,7 @@ function afws_render_secuencia_forzada( $oid, $order, $cats_config, $ya_facturad
         echo '<div style="margin-bottom:6px;">';
         echo '<label style="font-size:12px;display:block;margin-bottom:3px;"><strong>' . esc_html( $cat_name ) . '</strong> – Serie ' . esc_html( $cfg['serie'] ) . ' – próxima en configuración: <strong>' . (int) $prox . '</strong></label>';
         echo '<input type="number" min="1" name="afws_secuencia_forzada[' . esc_attr( $cat_id ) . ']" placeholder="' . esc_attr( $prox ) . '" style="width:100%;">';
+        echo '<label style="font-size:11px;display:block;margin-top:3px;"><input type="checkbox" name="afws_sec_actualizar_config[' . esc_attr( $cat_id ) . ']" value="1" checked> Actualizar la configuración a número + 1 (desmarque solo si está cubriendo un número antiguo que faltó)</label>';
         echo '</div>';
     }
     echo '<input type="hidden" name="afws_order_id_envio" value="' . (int) $oid . '">';
@@ -974,7 +1006,11 @@ function afws_post_venta( $payload ) {
  * Punto único de los hooks automáticos: al aprobarse el pago se emite la factura.
  */
 function afws_disparar_o_diferir( $order_id ) {
-    if ( afws_get_meta( $order_id, '_afws_facturado' ) ) return;
+    afws_log( "Orden #{$order_id} - Disparo automático (" . current_action() . ').' );
+    if ( afws_get_meta( $order_id, '_afws_facturado' ) ) {
+        afws_log( "Orden #{$order_id} - Ya figura como facturada, no se envía." );
+        return;
+    }
     // Pago aprobado (tarjeta, o transferencia pasada a En proceso/Completado) → se factura automáticamente
     afws_enviar_facturas( $order_id );
 }
@@ -982,6 +1018,47 @@ function afws_disparar_o_diferir( $order_id ) {
 add_action( 'woocommerce_payment_complete',        'afws_disparar_o_diferir', 10, 1 );
 add_action( 'woocommerce_order_status_processing', 'afws_disparar_o_diferir', 10, 1 );
 add_action( 'woocommerce_order_status_completed',  'afws_disparar_o_diferir', 10, 1 );
+
+// ── Respaldo: revisión cada 10 min de pedidos pagados que NUNCA se intentaron facturar ──
+// (por si la pasarela cambió el estado sin disparar los hooks de WooCommerce)
+add_filter( 'cron_schedules', function ( $s ) {
+    $s['afws_10min'] = [ 'interval' => 600, 'display' => 'Cada 10 minutos (Facturación FWS)' ];
+    return $s;
+} );
+add_action( 'init', function () {
+    if ( ! wp_next_scheduled( 'afws_cron_pendientes' ) ) {
+        wp_schedule_event( time() + 300, 'afws_10min', 'afws_cron_pendientes' );
+    }
+} );
+register_deactivation_hook( __FILE__, function () {
+    wp_clear_scheduled_hook( 'afws_cron_pendientes' );
+} );
+
+add_action( 'afws_cron_pendientes', 'afws_cron_pendientes' );
+function afws_cron_pendientes() {
+    $ids = wc_get_orders( [
+        'type'         => 'shop_order',
+        'status'       => [ 'processing', 'completed' ],
+        'date_created' => '>' . ( time() - 3 * DAY_IN_SECONDS ),
+        'limit'        => 20,
+        'return'       => 'ids',
+        'meta_query'   => [
+            'relation' => 'AND',
+            [ 'key' => '_afws_facturado',       'compare' => 'NOT EXISTS' ],
+            [ 'key' => '_afws_ultimo_intento',  'compare' => 'NOT EXISTS' ],
+            [ 'key' => '_afws_cron_revisado',   'compare' => 'NOT EXISTS' ],
+        ],
+    ] );
+    foreach ( (array) $ids as $id ) {
+        // Doble verificación (por si la consulta usó datos antiguos) y marca para no repetir
+        if ( afws_get_meta( $id, '_afws_facturado' ) || afws_get_meta( $id, '_afws_ultimo_intento' ) || afws_get_meta( $id, '_afws_cron_revisado' ) ) continue;
+        afws_set_meta( $id, '_afws_cron_revisado', time() );
+        afws_log( "Orden #{$id} - Revisión automática: pedido pagado que nunca se intentó facturar. Enviando." );
+        $o = wc_get_order( $id );
+        if ( $o ) $o->add_order_note( 'FWS: El pedido no se había enviado a facturar al cambiar de estado. Envío automático de respaldo.' );
+        afws_enviar_facturas( $id );
+    }
+}
 
 // ============================================================
 // 7. ENVÍO DE FACTURAS POR CATEGORÍA
@@ -1109,6 +1186,7 @@ function afws_enviar_facturas( $order_id, $manual = false ) {
     $errores_cat   = [];
     $hubo_error    = false;
     $overrides     = afws_overrides_desde_post( $order_id ); // "Secuencia a usar" (opcional) del panel del pedido
+    $no_mover_cfg  = afws_overrides_sin_actualizar_config( $order_id );
     $usadas_run    = [];
     $respuestas_run = [];
 
@@ -1284,14 +1362,21 @@ function afws_enviar_facturas( $order_id, $manual = false ) {
                 $secuencia = $sec_real;
             }
 
-            // La configuración pasa a la siguiente de la emitida, pero NUNCA retrocede:
-            // si se rellenó un hueco (ej. 55 con la configuración en 62) se mantiene en 62.
+            // Actualizar la configuración a la siguiente de la emitida.
+            // - Envío automático: siempre secuencia + 1.
+            // - Secuencia manual: también número + 1 (aunque sea menor: el número manual manda),
+            //   salvo que el administrador desmarcara la casilla para cubrir un hueco antiguo.
             $sec_actual = afws_leer_secuencia_serie( $serie, $cfg['secuencia'] ?? 1 );
-            if ( $secuencia + 1 > $sec_actual ) {
-                afws_set_secuencia_serie( $serie, $secuencia + 1 );
+            $fue_manual = $forzada > 0;
+            if ( $fue_manual && in_array( (int) $cat_id, $no_mover_cfg, true ) ) {
+                $order->add_order_note( "FWS [{$cat_name}] Secuencia {$secuencia} usada para cubrir un hueco; la configuración se mantiene en {$sec_actual} (casilla desmarcada)." );
             } else {
-                $order->add_order_note( "FWS [{$cat_name}] Secuencia {$secuencia} usada para cubrir un hueco; la próxima secuencia de configuración se mantiene en {$sec_actual}." );
+                afws_set_secuencia_serie( $serie, $secuencia + 1 );
+                if ( $sec_actual !== $secuencia + 1 ) {
+                    $order->add_order_note( "FWS [{$cat_name}] Próxima secuencia de configuración actualizada de {$sec_actual} a " . ( $secuencia + 1 ) . '.' );
+                }
             }
+            update_option( 'afws_ultima_emitida_' . sanitize_key( $serie ), $numero . ' (pedido #' . $order->get_order_number() . ', ' . current_time( 'Y-m-d H:i' ) . ')', false );
             afws_lock_soltar( 'afws_lk_serie_' . sanitize_key( $serie ) );
             $usadas_run[ $serie ][] = $secuencia;
 
